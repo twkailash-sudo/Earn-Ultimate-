@@ -117,7 +117,19 @@ class RealUnityAdsGateway : UnityAdsGateway {
         testMode: Boolean,
         listener: IUnityAdsInitializationListener
     ) {
-        UnityAds.initialize(context.applicationContext, gameId, testMode, listener)
+        val appCtx = context.applicationContext
+        try {
+            java.io.File(appCtx.cacheDir, "WebView/Default/HTTP Cache/Code Cache/wasm").mkdirs()
+        } catch (_: Throwable) {
+            // Best-effort cache directory preparation
+        }
+        try {
+            androidx.startup.AppInitializer.getInstance(appCtx)
+                .initializeComponent(com.unity3d.services.core.configuration.AdsSdkInitializer::class.java)
+        } catch (t: Throwable) {
+            Log.w(TAG, "AdsSdkInitializer manual init note: ${t.message}")
+        }
+        UnityAds.initialize(appCtx, gameId, testMode, listener)
     }
 
     override fun load(
@@ -150,8 +162,10 @@ class RealUnityAdsGateway : UnityAdsGateway {
 
 /**
  * Enforces strict Direct Unity Ads lifecycle rules:
+ * - Defers Unity Ads WebView/SDK initialization until an ad is requested, keeping startup fast and
+ *   avoiding unnecessary background WebView initialization on cold launch.
  * - One button click -> One unique requestId -> Exactly one load call.
- * - Duplicate requests are blocked while any request is loading or showing.
+ * - Duplicate requests are blocked while any request is initializing, loading, or showing.
  * - Loaded ad is shown at most once; never auto-retried on failure.
  * - Impressions are counted ONLY on UnityAds onUnityAdsShowStart (max 1 per request).
  * - Rewards are granted ONLY on Rewarded ad COMPLETED state (deduplicated permanently in Room).
@@ -193,62 +207,90 @@ class UnityAdsManager(
     private val lock = Any()
     private var activeSession: ActiveAdSession? = null
 
+    @Volatile
+    private var pendingConsentGranted: Boolean = true
+
     private val _uiState = MutableStateFlow(AdManagerUiState(testMode = testMode))
     val uiState: StateFlow<AdManagerUiState> = _uiState.asStateFlow()
 
     private val _feedbackEvents = MutableSharedFlow<AdFeedbackEvent>(extraBufferCapacity = 8)
     val feedbackEvents: SharedFlow<AdFeedbackEvent> = _feedbackEvents.asSharedFlow()
 
-    fun applyPrivacyConsent(consentGranted: Boolean) {
-        gateway.applyPrivacyConsent(appContext, consentGranted)
+    fun setPendingPrivacyConsent(consentGranted: Boolean) {
+        pendingConsentGranted = consentGranted
     }
 
-    fun initializeSdk() {
+    fun applyPrivacyConsent(consentGranted: Boolean) {
+        pendingConsentGranted = consentGranted
+        val initialized = synchronized(lock) {
+            _uiState.value.sdkInitState == SdkInitState.INITIALIZED || gateway.isInitialized()
+        }
+        if (initialized) {
+            mainThreadRunner {
+                gateway.applyPrivacyConsent(appContext, consentGranted)
+            }
+        }
+    }
+
+    fun initializeSdk(onComplete: (() -> Unit)? = null, onFailed: (() -> Unit)? = null) {
         synchronized(lock) {
             if (_uiState.value.sdkInitState == SdkInitState.INITIALIZING) {
                 return
             }
             if (gateway.isInitialized() || _uiState.value.sdkInitState == SdkInitState.INITIALIZED) {
                 _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
+                onComplete?.invoke()
                 return
             }
             if (gameId.isBlank()) {
                 _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
                 emitFeedback(R.string.err_ad_invalid_config, isError = true)
+                onFailed?.invoke()
                 return
             }
             _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZING)
         }
 
-        try {
-            gateway.initialize(
-                context = appContext.applicationContext,
-                gameId = gameId,
-                testMode = testMode,
-                listener = object : IUnityAdsInitializationListener {
-                    override fun onInitializationComplete() {
-                        synchronized(lock) {
-                            _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
+        mainThreadRunner {
+            try {
+                gateway.applyPrivacyConsent(appContext, pendingConsentGranted)
+                gateway.initialize(
+                    context = appContext.applicationContext,
+                    gameId = gameId,
+                    testMode = testMode,
+                    listener = object : IUnityAdsInitializationListener {
+                        override fun onInitializationComplete() {
+                            synchronized(lock) {
+                                _uiState.value =
+                                    _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
+                            }
+                            Log.i(
+                                TAG,
+                                "Unity Ads SDK initialized successfully (gameId=$gameId, testMode=$testMode)"
+                            )
+                            onComplete?.invoke()
                         }
-                        Log.i(TAG, "Unity Ads SDK initialized successfully (gameId=$gameId, testMode=$testMode)")
-                    }
 
-                    override fun onInitializationFailed(
-                        error: UnityAds.UnityAdsInitializationError,
-                        message: String
-                    ) {
-                        synchronized(lock) {
-                            _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
+                        override fun onInitializationFailed(
+                            error: UnityAds.UnityAdsInitializationError,
+                            message: String
+                        ) {
+                            synchronized(lock) {
+                                _uiState.value =
+                                    _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
+                            }
+                            Log.e(TAG, "Unity Ads initialization failed: $error - $message")
+                            onFailed?.invoke()
                         }
-                        Log.e(TAG, "Unity Ads initialization failed: $error - $message")
                     }
+                )
+            } catch (t: Throwable) {
+                synchronized(lock) {
+                    _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
                 }
-            )
-        } catch (t: Throwable) {
-            synchronized(lock) {
-                _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
+                Log.e(TAG, "Unity Ads initialize threw exception: ${t.message}", t)
+                onFailed?.invoke()
             }
-            Log.e(TAG, "Unity Ads initialize threw exception: ${t.message}", t)
         }
     }
 
@@ -281,6 +323,7 @@ class UnityAdsManager(
             return
         }
 
+        var needsInitialization = false
         val session: ActiveAdSession = synchronized(lock) {
             val currentSession = activeSession
             if (currentSession != null) {
@@ -304,13 +347,12 @@ class UnityAdsManager(
                 }
 
                 SdkInitState.NOT_INITIALIZED, SdkInitState.FAILED -> {
-                    // Kick off manual re-initialization without auto-loading an ad
-                    mainThreadRunner { initializeSdk() }
-                    emitFeedback(R.string.err_ad_initializing, isError = true)
-                    return
+                    needsInitialization = true
                 }
 
-                SdkInitState.INITIALIZED -> Unit
+                SdkInitState.INITIALIZED -> {
+                    needsInitialization = false
+                }
             }
 
             val requestId = requestIdGenerator()
@@ -329,6 +371,28 @@ class UnityAdsManager(
             newSession
         }
 
+        if (needsInitialization) {
+            initializeSdk(
+                onComplete = {
+                    val stillActive = synchronized(lock) {
+                        activeSession?.requestId == session.requestId
+                    }
+                    if (stillActive) {
+                        executeSingleLoad(session)
+                    }
+                },
+                onFailed = {
+                    if (clearSession(session.requestId)) {
+                        emitFeedback(R.string.err_ad_init_failed, isError = true)
+                    }
+                }
+            )
+        } else {
+            executeSingleLoad(session)
+        }
+    }
+
+    private fun executeSingleLoad(session: ActiveAdSession) {
         // Persist the actual load request (never counts as an impression or reward)
         scope.launch {
             statisticsManager.recordAdRequest(
@@ -352,15 +416,17 @@ class UnityAdsManager(
             }
         }
 
-        try {
-            gateway.load(session.placementId, session.requestId, loadListener)
-        } catch (t: Throwable) {
-            Log.e(TAG, "UnityAds.load exception: ${t.message}", t)
-            handleAdLoadFailed(
-                session.requestId,
-                UnityAds.UnityAdsLoadError.INTERNAL_ERROR,
-                t.message ?: "Unexpected load error"
-            )
+        mainThreadRunner {
+            try {
+                gateway.load(session.placementId, session.requestId, loadListener)
+            } catch (t: Throwable) {
+                Log.e(TAG, "UnityAds.load exception: ${t.message}", t)
+                handleAdLoadFailed(
+                    session.requestId,
+                    UnityAds.UnityAdsLoadError.INTERNAL_ERROR,
+                    t.message ?: "Unexpected load error"
+                )
+            }
         }
     }
 

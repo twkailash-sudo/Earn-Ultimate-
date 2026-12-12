@@ -46,11 +46,11 @@ class EarnUltimateApp : Application() {
             scope = appScope
         )
 
+        // Sync calendar date and load saved privacy consent without triggering eager WebView startup
         appScope.launch {
             statisticsManager.syncCalendarDate()
             val consentGranted = themePreferences.adConsentGrantedFlow.first()
-            unityAdsManager.applyPrivacyConsent(consentGranted)
-            unityAdsManager.initializeSdk()
+            unityAdsManager.setPendingPrivacyConsent(consentGranted)
         }
     }
 }

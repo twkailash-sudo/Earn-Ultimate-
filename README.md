@@ -34,3 +34,10 @@ Output: `app/build/outputs/apk/release/app-release.apk`
    ./gradlew :app:assembleRelease   # Signed Release APK
    ./gradlew :app:bundleRelease     # Signed Android App Bundle (AAB) for Google Play
    ```
+
+## Automatic GitHub APK Releases (GitHub Actions)
+This project includes `.github/workflows/build-and-release-apk.yml`:
+1. Push this project to GitHub (`main` or `master` branch) using AI Studio's **Settings → Push to GitHub**.
+2. GitHub Actions automatically builds `EARN-ULTIMATE-v1.0-debug.apk` and publishes it under your repository's **Releases** tab (and as an **Actions** artifact).
+3. You can also trigger a build manually anytime from the **Actions** tab → **Build and Release EARN ULTIMATE APK** → **Run workflow**.
+4. *(Optional)* To also build a signed Release APK automatically, add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` in GitHub **Settings → Secrets and variables → Actions**.

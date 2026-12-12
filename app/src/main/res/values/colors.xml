@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dark_background">#101321</color>
+    <color name="dark_card">#1B2338</color>
+    <color name="dark_border">#2A3450</color>
+    <color name="light_background">#F3F6FC</color>
+    <color name="light_card">#FFFFFF</color>
+    <color name="light_text_primary">#101A30</color>
+    <color name="brand_blue">#2468ED</color>
+    <color name="brand_green">#19A65A</color>
+    <color name="brand_cyan">#14A2DF</color>
+    <color name="launcher_bg">#0E071B</color>
+</resources>

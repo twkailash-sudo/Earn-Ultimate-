@@ -1,0 +1,75 @@
+<resources>
+    <string name="app_name">EARN ULTIMATE</string>
+    <string name="app_tagline">Watch ads and collect rewards</string>
+    <string name="mode_light">LIGHT MODE</string>
+    <string name="mode_dark">DARK MODE</string>
+    <string name="day_streak_format">Day streak: %1$d</string>
+
+    <string name="internet_connected">Internet: Connected</string>
+    <string name="internet_disconnected">Internet: Disconnected</string>
+    <string name="vpn_connected">VPN: Connected</string>
+    <string name="vpn_not_connected">VPN: Not connected</string>
+
+    <string name="live_mode_heading">Live mode - real ads</string>
+    <string name="test_mode_heading">Test mode - Unity test ads</string>
+    <string name="btn_show_rewarded_ads">SHOW REWARDED ADS</string>
+    <string name="btn_show_interstitial_ads">SHOW INTERSTITIAL ADS</string>
+    <string name="ad_loading_label">LOADING AD…</string>
+    <string name="ad_showing_label">SHOWING AD…</string>
+
+    <string name="stats_title">Your stats</string>
+    <string name="stats_ads_today">Ads today</string>
+    <string name="stats_rewards">Rewards</string>
+    <string name="stats_total_ads">Total ads</string>
+
+    <string name="community_title">Community</string>
+    <string name="community_subtitle">Updates, tips and support</string>
+    <string name="btn_telegram">TELEGRAM</string>
+    <string name="btn_share_app">SHARE APP</string>
+
+    <string name="action_rate_app">RATE APP</string>
+    <string name="action_privacy">PRIVACY</string>
+    <string name="action_contact">CONTACT</string>
+
+    <string name="footer_telegram">Telegram: @Selflearning69</string>
+    <string name="footer_version_ads">Version %1$s  |  Ads by Unity Ads</string>
+
+    <string name="cd_app_logo">EARN ULTIMATE app logo</string>
+    <string name="cd_toggle_theme">Switch between Light Mode and Dark Mode</string>
+    <string name="cd_close_dialog">Close dialog</string>
+
+    <string name="share_chooser_title">Share EARN ULTIMATE</string>
+    <string name="share_app_message">Try EARN ULTIMATE — Watch Ads and Collect Rewards! Join our community on Telegram: https://t.me/Selflearning69</string>
+
+    <string name="dialog_privacy_title">Privacy &amp; Ad Consent</string>
+    <string name="dialog_privacy_body">EARN ULTIMATE displays advertisements powered directly by the Unity Ads SDK. Your reward counts, ad statistics, and theme preferences are stored locally on your device. VPN status is shown for informational purposes only and is never used to alter ad delivery.</string>
+    <string name="dialog_privacy_consent_label">Allow personalized ads (GDPR / CCPA)</string>
+    <string name="dialog_privacy_consent_desc">Controls Unity Ads privacy consent metadata on this device.</string>
+    <string name="dialog_privacy_save">Save Preferences</string>
+
+    <string name="dialog_contact_title">Contact &amp; Support</string>
+    <string name="dialog_contact_body">Need help, updates, or want to report an issue with EARN ULTIMATE? Reach out to our official Telegram community.</string>
+    <string name="dialog_contact_open_telegram">Open @Selflearning69</string>
+
+    <string name="dialog_rate_title">Rate EARN ULTIMATE</string>
+    <string name="dialog_rate_body">Enjoying EARN ULTIMATE? Rating the app helps us grow and improve your experience.</string>
+    <string name="dialog_rate_now">Rate on Play Store</string>
+    <string name="dialog_close">Close</string>
+
+    <string name="err_internet_required">Internet connection required.</string>
+    <string name="err_ad_not_available">Advertisement is not available. Please try again later.</string>
+    <string name="err_ad_load_failed">Advertisement loading failed.</string>
+    <string name="err_ad_show_failed">Unable to display advertisement. Please try again.</string>
+    <string name="err_ad_timeout">Advertisement request timed out. Please try again.</string>
+    <string name="err_ad_invalid_config">Invalid Unity Ads configuration. Please verify Game ID and Ad Unit ID.</string>
+    <string name="err_ad_init_failed">Unity Ads SDK initialization failed. Please check your connection and try again.</string>
+    <string name="err_ad_initializing">Unity Ads is initializing. Please wait a moment and try again.</string>
+    <string name="err_ad_in_progress">An advertisement request is already in progress.</string>
+    <string name="err_ad_already_showing">An advertisement is already being displayed.</string>
+    <string name="err_activity_unavailable">Screen is not ready to show an advertisement. Please try again.</string>
+    <string name="msg_reward_collected">Reward collected! Your stats have been updated.</string>
+    <string name="msg_ad_skipped">Advertisement skipped. Watch the full ad to collect a reward.</string>
+    <string name="msg_interstitial_completed">Interstitial advertisement completed.</string>
+    <string name="msg_consent_saved">Privacy preferences updated for Unity Ads.</string>
+    <string name="msg_no_app_found">No compatible app found to open this link.</string>
+</resources>

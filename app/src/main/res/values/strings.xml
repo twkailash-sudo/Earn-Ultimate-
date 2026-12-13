@@ -21,6 +21,7 @@
     <string name="stats_ads_today">Ads today</string>
     <string name="stats_rewards">Rewards</string>
     <string name="stats_total_ads">Total ads</string>
+    <string name="stats_total_requests">Total Ad Requests</string>
 
     <string name="community_title">Community</string>
     <string name="community_subtitle">Updates, tips and support</string>
@@ -56,8 +57,8 @@
     <string name="dialog_rate_now">Rate on Play Store</string>
     <string name="dialog_close">Close</string>
 
-    <string name="err_internet_required">Internet connection required.</string>
-    <string name="err_ad_not_available">Advertisement is not available. Please try again later.</string>
+    <string name="err_internet_required">No Internet Connection. Please check your network.</string>
+    <string name="err_ad_not_available">Ads Not Available. Please try again later.</string>
     <string name="err_ad_load_failed">Advertisement loading failed.</string>
     <string name="err_ad_show_failed">Unable to display advertisement. Please try again.</string>
     <string name="err_ad_timeout">Advertisement request timed out. Please try again.</string>

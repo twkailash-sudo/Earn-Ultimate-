@@ -74,7 +74,8 @@ class EarnUltimateLogicTest {
             isInternetAvailableProvider = { true },
             gateway = gateway,
             scope = TestScope(testDispatcher),
-            mainThreadRunner = { it() }
+            mainThreadRunner = { it() },
+            enableAutoPreload = false
         )
 
         val activity = Robolectric.buildActivity(Activity::class.java).create().get()
@@ -89,8 +90,10 @@ class EarnUltimateLogicTest {
         assertEquals(UnityAdsConfig.REWARDED_AD_UNIT_ID, gateway.lastLoadedPlacement)
 
         // Duplicate load callbacks never show twice
-        gateway.loadListener?.onUnityAdsAdLoaded(UnityAdsConfig.REWARDED_AD_UNIT_ID)
-        gateway.loadListener?.onUnityAdsAdLoaded(UnityAdsConfig.REWARDED_AD_UNIT_ID)
+        gateway.loadListeners[UnityAdsConfig.REWARDED_AD_UNIT_ID]
+            ?.onUnityAdsAdLoaded(UnityAdsConfig.REWARDED_AD_UNIT_ID)
+        gateway.loadListeners[UnityAdsConfig.REWARDED_AD_UNIT_ID]
+            ?.onUnityAdsAdLoaded(UnityAdsConfig.REWARDED_AD_UNIT_ID)
         assertEquals(1, gateway.showCallCount)
         assertEquals(AdSessionPhase.SHOWING, manager.uiState.value.phase)
 
@@ -130,7 +133,8 @@ class EarnUltimateLogicTest {
             isInternetAvailableProvider = { true },
             gateway = gateway,
             scope = TestScope(testDispatcher),
-            mainThreadRunner = { it() }
+            mainThreadRunner = { it() },
+            enableAutoPreload = false
         )
         val activity = Robolectric.buildActivity(Activity::class.java).create().get()
         manager.initializeSdk()
@@ -138,7 +142,8 @@ class EarnUltimateLogicTest {
 
         // 1. Skipped Rewarded Ad -> impression counted, 0 reward
         manager.requestAndShowRewardedAd(activity)
-        gateway.loadListener?.onUnityAdsAdLoaded(UnityAdsConfig.REWARDED_AD_UNIT_ID)
+        gateway.loadListeners[UnityAdsConfig.REWARDED_AD_UNIT_ID]
+            ?.onUnityAdsAdLoaded(UnityAdsConfig.REWARDED_AD_UNIT_ID)
         gateway.showListener?.onUnityAdsShowStart(UnityAdsConfig.REWARDED_AD_UNIT_ID)
         gateway.showListener?.onUnityAdsShowComplete(
             UnityAdsConfig.REWARDED_AD_UNIT_ID,
@@ -147,7 +152,8 @@ class EarnUltimateLogicTest {
 
         // 2. Completed Interstitial Ad -> impression counted, 0 reward
         manager.requestAndShowInterstitialAd(activity)
-        gateway.loadListener?.onUnityAdsAdLoaded(UnityAdsConfig.INTERSTITIAL_AD_UNIT_ID)
+        gateway.loadListeners[UnityAdsConfig.INTERSTITIAL_AD_UNIT_ID]
+            ?.onUnityAdsAdLoaded(UnityAdsConfig.INTERSTITIAL_AD_UNIT_ID)
         gateway.showListener?.onUnityAdsShowStart(UnityAdsConfig.INTERSTITIAL_AD_UNIT_ID)
         gateway.showListener?.onUnityAdsShowComplete(
             UnityAdsConfig.INTERSTITIAL_AD_UNIT_ID,
@@ -175,14 +181,15 @@ class EarnUltimateLogicTest {
             isInternetAvailableProvider = { true },
             gateway = gateway,
             scope = TestScope(testDispatcher),
-            mainThreadRunner = { it() }
+            mainThreadRunner = { it() },
+            enableAutoPreload = false
         )
         val activity = Robolectric.buildActivity(Activity::class.java).create().get()
         manager.initializeSdk()
         gateway.initListener?.onInitializationComplete()
 
         manager.requestAndShowRewardedAd(activity)
-        gateway.loadListener?.onUnityAdsFailedToLoad(
+        gateway.loadListeners[UnityAdsConfig.REWARDED_AD_UNIT_ID]?.onUnityAdsFailedToLoad(
             UnityAdsConfig.REWARDED_AD_UNIT_ID,
             UnityAds.UnityAdsLoadError.NO_FILL,
             "No fill"
@@ -236,7 +243,7 @@ class EarnUltimateLogicTest {
         var showCallCount = 0
         var lastLoadedPlacement: String? = null
         var initListener: IUnityAdsInitializationListener? = null
-        var loadListener: IUnityAdsLoadListener? = null
+        val loadListeners = mutableMapOf<String, IUnityAdsLoadListener>()
         var showListener: IUnityAdsShowListener? = null
 
         override fun isInitialized(): Boolean = initialized
@@ -267,18 +274,16 @@ class EarnUltimateLogicTest {
 
         override fun load(
             placementId: String,
-            requestId: String,
             listener: IUnityAdsLoadListener
         ) {
             loadCallCount++
             lastLoadedPlacement = placementId
-            loadListener = listener
+            loadListeners[placementId] = listener
         }
 
         override fun show(
             activity: Activity,
             placementId: String,
-            requestId: String,
             listener: IUnityAdsShowListener
         ) {
             showCallCount++

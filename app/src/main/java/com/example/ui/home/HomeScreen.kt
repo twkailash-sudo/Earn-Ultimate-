@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -385,12 +386,20 @@ private fun LiveModeAdsCard(
     onDismissFeedback: () -> Unit
 ) {
     val colors = EarnUltimateTheme.colors
-    val isRewardedLoading = adState.isBusy && adState.activeFormat == AdFormat.REWARDED
-    val isInterstitialLoading = adState.isBusy && adState.activeFormat == AdFormat.INTERSTITIAL
-    val activePhaseLabel = when (adState.phase) {
-        AdSessionPhase.LOADING -> stringResource(R.string.ad_loading_label)
-        AdSessionPhase.SHOWING -> stringResource(R.string.ad_showing_label)
-        AdSessionPhase.IDLE -> ""
+    val isRewardedLoading = adState.isButtonLoading(AdFormat.REWARDED)
+    val isRewardedShowing = adState.isButtonShowing(AdFormat.REWARDED)
+    val isInterstitialLoading = adState.isButtonLoading(AdFormat.INTERSTITIAL)
+    val isInterstitialShowing = adState.isButtonShowing(AdFormat.INTERSTITIAL)
+
+    val rewardedLabel = when {
+        isRewardedShowing -> stringResource(R.string.ad_showing_label)
+        isRewardedLoading -> stringResource(R.string.ad_loading_label)
+        else -> stringResource(R.string.btn_show_rewarded_ads)
+    }
+    val interstitialLabel = when {
+        isInterstitialShowing -> stringResource(R.string.ad_showing_label)
+        isInterstitialLoading -> stringResource(R.string.ad_loading_label)
+        else -> stringResource(R.string.btn_show_interstitial_ads)
     }
 
     EarnUltimateSectionCard(modifier = Modifier.testTag("live_ads_card")) {
@@ -413,10 +422,10 @@ private fun LiveModeAdsCard(
             Spacer(modifier = Modifier.height(26.dp))
 
             AnimatedAdActionButton(
-                label = if (isRewardedLoading) activePhaseLabel else stringResource(R.string.btn_show_rewarded_ads),
+                label = rewardedLabel,
                 containerColor = colors.actionBlue,
-                isLoading = isRewardedLoading,
-                enabled = !adState.isBusy,
+                isLoading = isRewardedLoading || isRewardedShowing,
+                enabled = adState.isButtonEnabled(AdFormat.REWARDED),
                 onClick = onShowRewardedAd,
                 modifier = Modifier.testTag("show_rewarded_ad_button")
             )
@@ -424,10 +433,10 @@ private fun LiveModeAdsCard(
             Spacer(modifier = Modifier.height(18.dp))
 
             AnimatedAdActionButton(
-                label = if (isInterstitialLoading) activePhaseLabel else stringResource(R.string.btn_show_interstitial_ads),
+                label = interstitialLabel,
                 containerColor = colors.actionGreen,
-                isLoading = isInterstitialLoading,
-                enabled = !adState.isBusy,
+                isLoading = isInterstitialLoading || isInterstitialShowing,
+                enabled = adState.isButtonEnabled(AdFormat.INTERSTITIAL),
                 onClick = onShowInterstitialAd,
                 modifier = Modifier.testTag("show_interstitial_ad_button")
             )
@@ -596,6 +605,35 @@ private fun YourStatsCard(statistics: UserStatistics) {
                     modifier = Modifier
                         .weight(1f)
                         .testTag("stat_total_ads")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = colors.cardBorder
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("stat_total_requests"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.stats_total_requests),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary
+                )
+                Text(
+                    text = statistics.totalAdRequests.toString(),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary
                 )
             }
         }

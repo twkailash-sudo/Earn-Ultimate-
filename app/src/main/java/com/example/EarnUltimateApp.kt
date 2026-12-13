@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import com.example.ads.SdkInitState
 import com.example.ads.UnityAdsManager
 import com.example.data.local.EarnUltimateDatabase
 import com.example.data.local.ThemePreferences
@@ -11,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class EarnUltimateApp : Application() {
 
@@ -46,11 +48,27 @@ class EarnUltimateApp : Application() {
             scope = appScope
         )
 
-        // Sync calendar date and load saved privacy consent without triggering eager WebView startup
+        // Sync calendar date, apply saved privacy consent, and initialize Unity Ads immediately on launch
         appScope.launch {
             statisticsManager.syncCalendarDate()
             val consentGranted = themePreferences.adConsentGrantedFlow.first()
-            unityAdsManager.setPendingPrivacyConsent(consentGranted)
+            withContext(Dispatchers.Main) {
+                unityAdsManager.applyPrivacyConsent(consentGranted)
+                unityAdsManager.initializeSdk()
+            }
+        }
+
+        // Recover SDK initialization cleanly if app started offline and connectivity later restores
+        appScope.launch {
+            networkStatusMonitor.status.collect { status ->
+                if (status.isInternetConnected &&
+                    unityAdsManager.uiState.value.sdkInitState == SdkInitState.FAILED
+                ) {
+                    withContext(Dispatchers.Main) {
+                        unityAdsManager.initializeSdk()
+                    }
+                }
+            }
         }
     }
 }

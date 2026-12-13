@@ -12,7 +12,6 @@ import com.unity3d.ads.IUnityAdsInitializationListener
 import com.unity3d.ads.IUnityAdsLoadListener
 import com.unity3d.ads.IUnityAdsShowListener
 import com.unity3d.ads.UnityAds
-import com.unity3d.ads.UnityAdsLoadOptions
 import com.unity3d.ads.UnityAdsShowOptions
 import com.unity3d.ads.metadata.MetaData
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.UUID
 
@@ -51,9 +51,27 @@ data class AdManagerUiState(
     val phase: AdSessionPhase = AdSessionPhase.IDLE,
     val activeFormat: AdFormat? = null,
     val activeRequestId: String? = null,
+    val isRewardedReady: Boolean = false,
+    val isInterstitialReady: Boolean = false,
+    val isRewardedLoading: Boolean = false,
+    val isInterstitialLoading: Boolean = false,
+    val isShowingAd: Boolean = false,
     val testMode: Boolean = UnityAdsConfig.TEST_MODE
 ) {
-    val isBusy: Boolean get() = phase != AdSessionPhase.IDLE
+    val isBusy: Boolean get() = isShowingAd || phase != AdSessionPhase.IDLE
+
+    fun isButtonLoading(format: AdFormat): Boolean = when (format) {
+        AdFormat.REWARDED -> !isShowingAd && phase == AdSessionPhase.LOADING && activeFormat == AdFormat.REWARDED
+        AdFormat.INTERSTITIAL -> !isShowingAd && phase == AdSessionPhase.LOADING && activeFormat == AdFormat.INTERSTITIAL
+    }
+
+    fun isButtonShowing(format: AdFormat): Boolean =
+        isShowingAd && activeFormat == format
+
+    fun isButtonEnabled(format: AdFormat): Boolean {
+        if (isShowingAd) return false
+        return !(phase == AdSessionPhase.LOADING && activeFormat == format)
+    }
 }
 
 data class AdFeedbackEvent(
@@ -64,7 +82,7 @@ data class AdFeedbackEvent(
 
 /**
  * Abstraction over direct Unity Ads SDK static calls so production uses the real Unity Ads SDK
- * directly while JVM unit tests can verify the strict one-request-one-impression state machine.
+ * directly (without bidding objectId) while JVM unit tests can verify every state transition.
  */
 interface UnityAdsGateway {
     fun isInitialized(): Boolean
@@ -78,14 +96,12 @@ interface UnityAdsGateway {
 
     fun load(
         placementId: String,
-        requestId: String,
         listener: IUnityAdsLoadListener
     )
 
     fun show(
         activity: Activity,
         placementId: String,
-        requestId: String,
         listener: IUnityAdsShowListener
     )
 }
@@ -107,7 +123,7 @@ class RealUnityAdsGateway : UnityAdsGateway {
             privacyMetaData["privacy.consent"] = consentGranted
             privacyMetaData.commit()
         } catch (t: Throwable) {
-            Log.w(TAG, "Unable to commit Unity Ads privacy metadata: ${t.message}")
+            safeLogWarn("Unable to commit Unity Ads privacy metadata: ${t.message}")
         }
     }
 
@@ -119,7 +135,7 @@ class RealUnityAdsGateway : UnityAdsGateway {
     ) {
         val appCtx = context.applicationContext
         try {
-            java.io.File(appCtx.cacheDir, "WebView/Default/HTTP Cache/Code Cache/wasm").mkdirs()
+            File(appCtx.cacheDir, "WebView/Default/HTTP Cache/Code Cache/wasm").mkdirs()
         } catch (_: Throwable) {
             // Best-effort cache directory preparation
         }
@@ -127,32 +143,33 @@ class RealUnityAdsGateway : UnityAdsGateway {
             androidx.startup.AppInitializer.getInstance(appCtx)
                 .initializeComponent(com.unity3d.services.core.configuration.AdsSdkInitializer::class.java)
         } catch (t: Throwable) {
-            Log.w(TAG, "AdsSdkInitializer manual init note: ${t.message}")
+            safeLogWarn("AdsSdkInitializer manual init note: ${t.message}")
         }
         UnityAds.initialize(appCtx, gameId, testMode, listener)
     }
 
     override fun load(
         placementId: String,
-        requestId: String,
         listener: IUnityAdsLoadListener
     ) {
-        val options = UnityAdsLoadOptions().apply {
-            setObjectId(requestId)
-        }
-        UnityAds.load(placementId, options, listener)
+        // Direct Unity Ads placement load without server-side bidding objectId
+        UnityAds.load(placementId, listener)
     }
 
     override fun show(
         activity: Activity,
         placementId: String,
-        requestId: String,
         listener: IUnityAdsShowListener
     ) {
-        val options = UnityAdsShowOptions().apply {
-            setObjectId(requestId)
+        // Direct Unity Ads placement show without server-side bidding objectId
+        UnityAds.show(activity, placementId, UnityAdsShowOptions(), listener)
+    }
+
+    private fun safeLogWarn(message: String) {
+        try {
+            Log.w(TAG, message)
+        } catch (_: Throwable) {
         }
-        UnityAds.show(activity, placementId, options, listener)
     }
 
     companion object {
@@ -161,15 +178,14 @@ class RealUnityAdsGateway : UnityAdsGateway {
 }
 
 /**
- * Enforces strict Direct Unity Ads lifecycle rules:
- * - Defers Unity Ads WebView/SDK initialization until an ad is requested, keeping startup fast and
- *   avoiding unnecessary background WebView initialization on cold launch.
- * - One button click -> One unique requestId -> Exactly one load call.
- * - Duplicate requests are blocked while any request is initializing, loading, or showing.
- * - Loaded ad is shown at most once; never auto-retried on failure.
- * - Impressions are counted ONLY on UnityAds onUnityAdsShowStart (max 1 per request).
- * - Rewards are granted ONLY on Rewarded ad COMPLETED state (deduplicated permanently in Room).
- * - Interstitial ads NEVER grant rewards.
+ * Direct Unity Ads SDK manager with:
+ * - Database-first request recording: every load generates a unique requestId, awaits Room persistence,
+ *   and aborts UnityAds.load() if Room persistence fails or rejects a duplicate.
+ * - Independent per-placement ready/loading state for Rewarded and Interstitial placements.
+ * - Automatic background preloading on SDK init and after ad show completion/failure (never on load failure).
+ * - Strict 1-request = max-1-show = max-1-impression = max-1-reward state machine.
+ * - 30-second cooldown after a user-facing load failure to prevent repeated accidental spam requests.
+ * - Structured Logcat diagnostics for every ad lifecycle stage.
  */
 class UnityAdsManager(
     private val appContext: Context,
@@ -189,23 +205,39 @@ class UnityAdsManager(
     private val rewardedAdUnitId: String = UnityAdsConfig.REWARDED_AD_UNIT_ID,
     private val interstitialAdUnitId: String = UnityAdsConfig.INTERSTITIAL_AD_UNIT_ID,
     private val testMode: Boolean = UnityAdsConfig.TEST_MODE,
-    private val requestIdGenerator: () -> String = { UUID.randomUUID().toString() }
+    private val enableAutoPreload: Boolean = true,
+    private val failureCooldownMs: Long = DEFAULT_FAILURE_COOLDOWN_MS,
+    private val timeMillisProvider: () -> Long = { System.currentTimeMillis() },
+    private val requestIdGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val isActivityValid: (Activity?) -> Boolean = { it != null && !it.isFinishing && !it.isDestroyed }
 ) {
 
-    private data class ActiveAdSession(
-        val requestId: String,
-        val placementId: String,
+    private enum class SlotStatus {
+        IDLE,
+        LOADING,
+        READY,
+        SHOWING
+    }
+
+    private data class PlacementSlot(
         val format: AdFormat,
-        var activityRef: WeakReference<Activity>,
+        val placementId: String,
+        var status: SlotStatus = SlotStatus.IDLE,
+        var requestId: String? = null,
         var hasLoaded: Boolean = false,
         var hasShown: Boolean = false,
         var hasStartedImpression: Boolean = false,
         var hasCompleted: Boolean = false,
-        var rewardGranted: Boolean = false
+        var rewardGranted: Boolean = false,
+        var showWhenLoaded: Boolean = false,
+        var pendingActivityRef: WeakReference<Activity>? = null,
+        var lastFailureTimestampMs: Long = 0L
     )
 
     private val lock = Any()
-    private var activeSession: ActiveAdSession? = null
+    private val rewardedSlot = PlacementSlot(AdFormat.REWARDED, rewardedAdUnitId)
+    private val interstitialSlot = PlacementSlot(AdFormat.INTERSTITIAL, interstitialAdUnitId)
+    private val pendingInitShowRequests = mutableMapOf<AdFormat, WeakReference<Activity>>()
 
     @Volatile
     private var pendingConsentGranted: Boolean = true
@@ -213,8 +245,52 @@ class UnityAdsManager(
     private val _uiState = MutableStateFlow(AdManagerUiState(testMode = testMode))
     val uiState: StateFlow<AdManagerUiState> = _uiState.asStateFlow()
 
-    private val _feedbackEvents = MutableSharedFlow<AdFeedbackEvent>(extraBufferCapacity = 8)
+    private val _feedbackEvents = MutableSharedFlow<AdFeedbackEvent>(extraBufferCapacity = 16)
     val feedbackEvents: SharedFlow<AdFeedbackEvent> = _feedbackEvents.asSharedFlow()
+
+    private fun slotFor(format: AdFormat): PlacementSlot = when (format) {
+        AdFormat.REWARDED -> rewardedSlot
+        AdFormat.INTERSTITIAL -> interstitialSlot
+    }
+
+    private fun isAnySlotShowingLocked(): Boolean =
+        rewardedSlot.status == SlotStatus.SHOWING || interstitialSlot.status == SlotStatus.SHOWING
+
+    private fun publishUiStateLocked() {
+        val showingSlot = when {
+            rewardedSlot.status == SlotStatus.SHOWING -> rewardedSlot
+            interstitialSlot.status == SlotStatus.SHOWING -> interstitialSlot
+            else -> null
+        }
+
+        val userWaitingSlot = when {
+            rewardedSlot.showWhenLoaded && rewardedSlot.status == SlotStatus.LOADING -> rewardedSlot
+            interstitialSlot.showWhenLoaded && interstitialSlot.status == SlotStatus.LOADING -> interstitialSlot
+            pendingInitShowRequests.containsKey(AdFormat.REWARDED) -> rewardedSlot
+            pendingInitShowRequests.containsKey(AdFormat.INTERSTITIAL) -> interstitialSlot
+            else -> null
+        }
+
+        val currentPhase = when {
+            showingSlot != null -> AdSessionPhase.SHOWING
+            userWaitingSlot != null -> AdSessionPhase.LOADING
+            else -> AdSessionPhase.IDLE
+        }
+
+        val activeSlot = showingSlot ?: userWaitingSlot
+
+        _uiState.value = _uiState.value.copy(
+            phase = currentPhase,
+            activeFormat = activeSlot?.format,
+            activeRequestId = activeSlot?.requestId,
+            isRewardedReady = rewardedSlot.status == SlotStatus.READY && !rewardedSlot.hasShown,
+            isInterstitialReady = interstitialSlot.status == SlotStatus.READY && !interstitialSlot.hasShown,
+            isRewardedLoading = rewardedSlot.status == SlotStatus.LOADING,
+            isInterstitialLoading = interstitialSlot.status == SlotStatus.LOADING,
+            isShowingAd = showingSlot != null,
+            testMode = testMode
+        )
+    }
 
     fun setPendingPrivacyConsent(consentGranted: Boolean) {
         pendingConsentGranted = consentGranted
@@ -222,30 +298,23 @@ class UnityAdsManager(
 
     fun applyPrivacyConsent(consentGranted: Boolean) {
         pendingConsentGranted = consentGranted
-        val initialized = synchronized(lock) {
-            _uiState.value.sdkInitState == SdkInitState.INITIALIZED || gateway.isInitialized()
-        }
-        if (initialized) {
-            mainThreadRunner {
-                gateway.applyPrivacyConsent(appContext, consentGranted)
-            }
+        mainThreadRunner {
+            gateway.applyPrivacyConsent(appContext, consentGranted)
         }
     }
 
-    fun initializeSdk(onComplete: (() -> Unit)? = null, onFailed: (() -> Unit)? = null) {
+    fun initializeSdk() {
         synchronized(lock) {
             if (_uiState.value.sdkInitState == SdkInitState.INITIALIZING) {
                 return
             }
             if (gateway.isInitialized() || _uiState.value.sdkInitState == SdkInitState.INITIALIZED) {
                 _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
-                onComplete?.invoke()
                 return
             }
             if (gameId.isBlank()) {
                 _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
                 emitFeedback(R.string.err_ad_invalid_config, isError = true)
-                onFailed?.invoke()
                 return
             }
             _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZING)
@@ -255,43 +324,87 @@ class UnityAdsManager(
             try {
                 gateway.applyPrivacyConsent(appContext, pendingConsentGranted)
                 gateway.initialize(
-                    context = appContext.applicationContext,
+                    context = appContext,
                     gameId = gameId,
                     testMode = testMode,
                     listener = object : IUnityAdsInitializationListener {
                         override fun onInitializationComplete() {
-                            synchronized(lock) {
-                                _uiState.value =
-                                    _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
-                            }
-                            Log.i(
-                                TAG,
-                                "Unity Ads SDK initialized successfully (gameId=$gameId, testMode=$testMode)"
-                            )
-                            onComplete?.invoke()
+                            handleInitializationComplete()
                         }
 
                         override fun onInitializationFailed(
                             error: UnityAds.UnityAdsInitializationError,
                             message: String
                         ) {
-                            synchronized(lock) {
-                                _uiState.value =
-                                    _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
-                            }
-                            Log.e(TAG, "Unity Ads initialization failed: $error - $message")
-                            onFailed?.invoke()
+                            handleInitializationFailed(error, message)
                         }
                     }
                 )
             } catch (t: Throwable) {
-                synchronized(lock) {
-                    _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
-                }
-                Log.e(TAG, "Unity Ads initialize threw exception: ${t.message}", t)
-                onFailed?.invoke()
+                handleInitializationFailed(
+                    UnityAds.UnityAdsInitializationError.INTERNAL_ERROR,
+                    t.message ?: "Unexpected initialization exception"
+                )
             }
         }
+    }
+
+    private fun handleInitializationComplete() {
+        val queuedShowRequests: Map<AdFormat, Activity?>
+        synchronized(lock) {
+            _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
+            queuedShowRequests = pendingInitShowRequests.mapValues { it.value.get() }
+            pendingInitShowRequests.clear()
+            publishUiStateLocked()
+        }
+
+        safeLogInfo(
+            "Unity Ads SDK initialized successfully (gameId=$gameId, testMode=$testMode, timestamp=${timeMillisProvider()})"
+        )
+
+        // Serve any user tap that waited for SDK initialization first
+        queuedShowRequests.forEach { (format, activity) ->
+            if (isActivityValid(activity)) {
+                loadPlacement(format = format, showWhenLoaded = true, activity = activity)
+            }
+        }
+
+        // Preload both placements independently in the background
+        if (enableAutoPreload && isInternetAvailableProvider()) {
+            if (!queuedShowRequests.containsKey(AdFormat.REWARDED)) {
+                preloadRewardedAd()
+            }
+            if (!queuedShowRequests.containsKey(AdFormat.INTERSTITIAL)) {
+                preloadInterstitialAd()
+            }
+        }
+    }
+
+    private fun handleInitializationFailed(
+        error: UnityAds.UnityAdsInitializationError,
+        message: String
+    ) {
+        val hadPendingUserTap: Boolean
+        synchronized(lock) {
+            _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.FAILED)
+            hadPendingUserTap = pendingInitShowRequests.isNotEmpty()
+            pendingInitShowRequests.clear()
+            publishUiStateLocked()
+        }
+        safeLogError(
+            "Unity Ads initialization failed (error=$error, message=$message, timestamp=${timeMillisProvider()})"
+        )
+        if (hadPendingUserTap) {
+            emitFeedback(R.string.err_ad_init_failed, isError = true)
+        }
+    }
+
+    fun preloadRewardedAd() {
+        loadPlacement(format = AdFormat.REWARDED, showWhenLoaded = false, activity = null)
+    }
+
+    fun preloadInterstitialAd() {
+        loadPlacement(format = AdFormat.INTERSTITIAL, showWhenLoaded = false, activity = null)
     }
 
     fun requestAndShowRewardedAd(activity: Activity?) {
@@ -308,31 +421,24 @@ class UnityAdsManager(
             return
         }
 
-        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+        if (activity == null || !isActivityValid(activity)) {
             emitFeedback(R.string.err_activity_unavailable, isError = true)
             return
         }
 
-        val placementId = when (format) {
-            AdFormat.REWARDED -> rewardedAdUnitId
-            AdFormat.INTERSTITIAL -> interstitialAdUnitId
-        }
-
-        if (gameId.isBlank() || placementId.isBlank()) {
+        val slot = slotFor(format)
+        if (gameId.isBlank() || slot.placementId.isBlank()) {
             emitFeedback(R.string.err_ad_invalid_config, isError = true)
             return
         }
 
-        var needsInitialization = false
-        val session: ActiveAdSession = synchronized(lock) {
-            val currentSession = activeSession
-            if (currentSession != null) {
-                val msg = if (_uiState.value.phase == AdSessionPhase.SHOWING) {
-                    R.string.err_ad_already_showing
-                } else {
-                    R.string.err_ad_in_progress
-                }
-                emitFeedback(msg, isError = true)
+        var shouldInitSdk = false
+        var shouldStartLoad = false
+        var showReadyRequestId: String? = null
+
+        synchronized(lock) {
+            if (isAnySlotShowingLocked()) {
+                emitFeedback(R.string.err_ad_already_showing, isError = true)
                 return
             }
 
@@ -340,208 +446,406 @@ class UnityAdsManager(
                 _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
             }
 
-            when (_uiState.value.sdkInitState) {
-                SdkInitState.INITIALIZING -> {
-                    emitFeedback(R.string.err_ad_initializing, isError = true)
+            when (slot.status) {
+                SlotStatus.READY -> {
+                    if (!slot.hasShown && slot.requestId != null) {
+                        // Consume this loaded ad atomically so it can NEVER be shown twice
+                        slot.hasShown = true
+                        slot.status = SlotStatus.SHOWING
+                        slot.showWhenLoaded = false
+                        slot.pendingActivityRef = null
+                        showReadyRequestId = slot.requestId
+                        publishUiStateLocked()
+                    } else {
+                        slot.resetToIdle()
+                        shouldStartLoad = true
+                    }
+                }
+
+                SlotStatus.LOADING -> {
+                    if (slot.showWhenLoaded) {
+                        // Rapid double tap while user request is already in flight
+                        emitFeedback(R.string.err_ad_in_progress, isError = true)
+                    } else {
+                        // Background preload is already in flight -> attach user intent to that single load
+                        slot.showWhenLoaded = true
+                        slot.pendingActivityRef = WeakReference(activity)
+                        publishUiStateLocked()
+                    }
                     return
                 }
 
-                SdkInitState.NOT_INITIALIZED, SdkInitState.FAILED -> {
-                    needsInitialization = true
+                SlotStatus.SHOWING -> {
+                    emitFeedback(R.string.err_ad_already_showing, isError = true)
+                    return
                 }
 
-                SdkInitState.INITIALIZED -> {
-                    needsInitialization = false
+                SlotStatus.IDLE -> {
+                    // Enforce 30-second cooldown after a failed manual load request
+                    val elapsedSinceFailure = timeMillisProvider() - slot.lastFailureTimestampMs
+                    if (slot.lastFailureTimestampMs > 0L && elapsedSinceFailure in 0 until failureCooldownMs) {
+                        emitFeedback(R.string.err_ad_not_available, isError = true)
+                        return
+                    }
+
+                    when (_uiState.value.sdkInitState) {
+                        SdkInitState.INITIALIZED -> {
+                            shouldStartLoad = true
+                        }
+
+                        SdkInitState.INITIALIZING -> {
+                            pendingInitShowRequests[format] = WeakReference(activity)
+                            publishUiStateLocked()
+                            return
+                        }
+
+                        SdkInitState.NOT_INITIALIZED, SdkInitState.FAILED -> {
+                            pendingInitShowRequests[format] = WeakReference(activity)
+                            publishUiStateLocked()
+                            shouldInitSdk = true
+                        }
+                    }
                 }
             }
-
-            val requestId = requestIdGenerator()
-            val newSession = ActiveAdSession(
-                requestId = requestId,
-                placementId = placementId,
-                format = format,
-                activityRef = WeakReference(activity)
-            )
-            activeSession = newSession
-            _uiState.value = _uiState.value.copy(
-                phase = AdSessionPhase.LOADING,
-                activeFormat = format,
-                activeRequestId = requestId
-            )
-            newSession
         }
 
-        if (needsInitialization) {
-            initializeSdk(
-                onComplete = {
-                    val stillActive = synchronized(lock) {
-                        activeSession?.requestId == session.requestId
-                    }
-                    if (stillActive) {
-                        executeSingleLoad(session)
-                    }
-                },
-                onFailed = {
-                    if (clearSession(session.requestId)) {
-                        emitFeedback(R.string.err_ad_init_failed, isError = true)
-                    }
-                }
-            )
-        } else {
-            executeSingleLoad(session)
+        showReadyRequestId?.let { reqId ->
+            dispatchShowOnMainThread(activity, slot, reqId)
+            return
+        }
+
+        if (shouldInitSdk) {
+            initializeSdk()
+            return
+        }
+
+        if (shouldStartLoad) {
+            loadPlacement(format = format, showWhenLoaded = true, activity = activity)
         }
     }
 
-    private fun executeSingleLoad(session: ActiveAdSession) {
-        // Persist the actual load request (never counts as an impression or reward)
+    private fun loadPlacement(format: AdFormat, showWhenLoaded: Boolean, activity: Activity?) {
+        if (!isInternetAvailableProvider()) {
+            if (showWhenLoaded) {
+                emitFeedback(R.string.err_internet_required, isError = true)
+            }
+            return
+        }
+
+        val slot = slotFor(format)
+        if (gameId.isBlank() || slot.placementId.isBlank()) {
+            if (showWhenLoaded) {
+                emitFeedback(R.string.err_ad_invalid_config, isError = true)
+            }
+            return
+        }
+
+        val requestId: String = synchronized(lock) {
+            if (gateway.isInitialized() && _uiState.value.sdkInitState != SdkInitState.INITIALIZED) {
+                _uiState.value = _uiState.value.copy(sdkInitState = SdkInitState.INITIALIZED)
+            }
+            if (_uiState.value.sdkInitState != SdkInitState.INITIALIZED) {
+                return
+            }
+            if (slot.status != SlotStatus.IDLE) {
+                return
+            }
+
+            val newRequestId = requestIdGenerator()
+            slot.status = SlotStatus.LOADING
+            slot.requestId = newRequestId
+            slot.hasLoaded = false
+            slot.hasShown = false
+            slot.hasStartedImpression = false
+            slot.hasCompleted = false
+            slot.rewardGranted = false
+            slot.showWhenLoaded = showWhenLoaded
+            slot.pendingActivityRef = activity?.let { WeakReference(it) }
+            publishUiStateLocked()
+            newRequestId
+        }
+
+        logLifecycleEvent(
+            event = "REQUEST_CREATED",
+            requestId = requestId,
+            placementId = slot.placementId,
+            format = format,
+            status = if (showWhenLoaded) "USER_CLICK" else "BACKGROUND_PRELOAD"
+        )
+
+        // STRICT DATABASE-FIRST ORDER:
+        // 1) Save unique requestId in Room on IO coroutine without blocking Main thread.
+        // 2) Verify persistence succeeded and requestId was not already processed.
+        // 3) ONLY THEN invoke UnityAds.load() on Main thread.
         scope.launch {
-            statisticsManager.recordAdRequest(
-                requestId = session.requestId,
-                placementId = session.placementId,
-                adFormat = session.format.name
+            val saved = statisticsManager.recordAdRequest(
+                requestId = requestId,
+                placementId = slot.placementId,
+                adFormat = format.name
             )
-        }
 
-        val loadListener = object : IUnityAdsLoadListener {
-            override fun onUnityAdsAdLoaded(loadedPlacementId: String) {
-                handleAdLoaded(session.requestId, loadedPlacementId)
-            }
-
-            override fun onUnityAdsFailedToLoad(
-                failedPlacementId: String,
-                error: UnityAds.UnityAdsLoadError,
-                message: String
-            ) {
-                handleAdLoadFailed(session.requestId, error, message)
-            }
-        }
-
-        mainThreadRunner {
-            try {
-                gateway.load(session.placementId, session.requestId, loadListener)
-            } catch (t: Throwable) {
-                Log.e(TAG, "UnityAds.load exception: ${t.message}", t)
-                handleAdLoadFailed(
-                    session.requestId,
-                    UnityAds.UnityAdsLoadError.INTERNAL_ERROR,
-                    t.message ?: "Unexpected load error"
+            if (!saved) {
+                val notifyUser = synchronized(lock) {
+                    if (slot.requestId == requestId && slot.status == SlotStatus.LOADING) {
+                        val wasUserTap = slot.showWhenLoaded
+                        slot.resetToIdle()
+                        publishUiStateLocked()
+                        wasUserTap
+                    } else {
+                        false
+                    }
+                }
+                logLifecycleEvent(
+                    event = "AD_LOAD_FAILED",
+                    requestId = requestId,
+                    placementId = slot.placementId,
+                    format = format,
+                    status = "DATABASE_SAVE_FAILED_ABORTED_LOAD"
                 )
+                if (notifyUser) {
+                    emitFeedback(R.string.err_ad_load_failed, isError = true)
+                }
+                return@launch
+            }
+
+            logLifecycleEvent(
+                event = "REQUEST_SAVED",
+                requestId = requestId,
+                placementId = slot.placementId,
+                format = format,
+                status = "PERSISTED_IN_ROOM"
+            )
+
+            val stillValid = synchronized(lock) {
+                slot.requestId == requestId && slot.status == SlotStatus.LOADING
+            }
+            if (!stillValid) return@launch
+
+            val loadListener = object : IUnityAdsLoadListener {
+                override fun onUnityAdsAdLoaded(loadedPlacementId: String) {
+                    handleAdLoaded(format, requestId)
+                }
+
+                override fun onUnityAdsFailedToLoad(
+                    failedPlacementId: String,
+                    error: UnityAds.UnityAdsLoadError,
+                    message: String
+                ) {
+                    handleAdLoadFailed(format, requestId, error, message)
+                }
+            }
+
+            mainThreadRunner {
+                val canInvokeLoad = synchronized(lock) {
+                    slot.requestId == requestId && slot.status == SlotStatus.LOADING
+                }
+                if (!canInvokeLoad) return@mainThreadRunner
+
+                logLifecycleEvent(
+                    event = "UNITY_LOAD_CALLED",
+                    requestId = requestId,
+                    placementId = slot.placementId,
+                    format = format,
+                    status = "CALLING_UNITY_ADS_LOAD"
+                )
+                try {
+                    gateway.load(slot.placementId, loadListener)
+                } catch (t: Throwable) {
+                    handleAdLoadFailed(
+                        format = format,
+                        requestId = requestId,
+                        error = UnityAds.UnityAdsLoadError.INTERNAL_ERROR,
+                        message = t.message ?: "Unexpected UnityAds.load exception"
+                    )
+                }
             }
         }
     }
 
-    private fun handleAdLoaded(requestId: String, placementId: String) {
-        val targetActivity: Activity?
-        val sessionFormat: AdFormat
-        val sessionPlacement: String
+    private fun handleAdLoaded(format: AdFormat, requestId: String) {
+        val slot = slotFor(format)
+        var activityToShow: Activity? = null
+        var shouldShowNow = false
+        var activityUnavailable = false
 
         synchronized(lock) {
-            val session = activeSession
-            if (session == null || session.requestId != requestId) {
+            if (slot.requestId != requestId || slot.status != SlotStatus.LOADING || slot.hasLoaded) {
                 return
             }
-            // Guarantee loaded ad can NEVER be shown more than once
-            if (session.hasShown) {
-                return
+            slot.hasLoaded = true
+            slot.lastFailureTimestampMs = 0L
+
+            if (slot.showWhenLoaded && !isAnySlotShowingLocked() && !slot.hasShown) {
+                val targetActivity = slot.pendingActivityRef?.get()
+                if (isActivityValid(targetActivity)) {
+                    slot.hasShown = true
+                    slot.status = SlotStatus.SHOWING
+                    slot.showWhenLoaded = false
+                    slot.pendingActivityRef = null
+                    activityToShow = targetActivity
+                    shouldShowNow = true
+                } else {
+                    // Keep ad ready so user can show it once Activity is active again
+                    slot.status = SlotStatus.READY
+                    slot.showWhenLoaded = false
+                    slot.pendingActivityRef = null
+                    activityUnavailable = true
+                }
+            } else {
+                slot.status = SlotStatus.READY
+                slot.showWhenLoaded = false
+                slot.pendingActivityRef = null
             }
-            session.hasLoaded = true
-            session.hasShown = true
-            sessionFormat = session.format
-            sessionPlacement = session.placementId
-            targetActivity = session.activityRef.get()
-            _uiState.value = _uiState.value.copy(phase = AdSessionPhase.SHOWING)
+            publishUiStateLocked()
         }
+
+        logLifecycleEvent(
+            event = "AD_LOAD_SUCCESS",
+            requestId = requestId,
+            placementId = slot.placementId,
+            format = format,
+            status = if (shouldShowNow) "LOADED_AND_SHOWING" else "LOADED_READY"
+        )
 
         scope.launch {
             statisticsManager.markAdLoaded(requestId)
         }
 
-        if (targetActivity == null || targetActivity.isFinishing || targetActivity.isDestroyed) {
-            clearSession(requestId)
-            scope.launch { statisticsManager.markAdFailed(requestId) }
+        if (activityUnavailable) {
             emitFeedback(R.string.err_activity_unavailable, isError = true)
             return
         }
 
+        if (shouldShowNow) {
+            activityToShow?.let { target ->
+                dispatchShowOnMainThread(target, slot, requestId)
+            }
+        }
+    }
+
+    private fun dispatchShowOnMainThread(activity: Activity, slot: PlacementSlot, requestId: String) {
         val showListener = object : IUnityAdsShowListener {
             override fun onUnityAdsShowFailure(
                 failedPlacementId: String,
                 error: UnityAds.UnityAdsShowError,
                 message: String
             ) {
-                handleShowFailure(requestId, error, message)
+                handleShowFailure(slot.format, requestId, error, message)
             }
 
             override fun onUnityAdsShowStart(startedPlacementId: String) {
-                handleShowStart(requestId)
+                handleShowStart(slot.format, requestId)
             }
 
             override fun onUnityAdsShowClick(clickedPlacementId: String) {
-                Log.d(TAG, "Unity Ad clicked: $clickedPlacementId (requestId=$requestId)")
+                safeLogInfo("Unity Ad clicked (requestId=$requestId, placementId=$clickedPlacementId)")
             }
 
             override fun onUnityAdsShowComplete(
                 completedPlacementId: String,
                 state: UnityAds.UnityAdsShowCompletionState
             ) {
-                handleShowComplete(requestId, sessionFormat, sessionPlacement, state)
+                handleShowComplete(slot.format, requestId, state)
             }
         }
 
         mainThreadRunner {
-            if (targetActivity.isFinishing || targetActivity.isDestroyed) {
-                clearSession(requestId)
+            if (!isActivityValid(activity)) {
+                synchronized(lock) {
+                    if (slot.requestId == requestId) {
+                        slot.resetToIdle()
+                        publishUiStateLocked()
+                    }
+                }
                 scope.launch { statisticsManager.markAdFailed(requestId) }
                 emitFeedback(R.string.err_activity_unavailable, isError = true)
                 return@mainThreadRunner
             }
+
+            logLifecycleEvent(
+                event = "UNITY_SHOW_CALLED",
+                requestId = requestId,
+                placementId = slot.placementId,
+                format = slot.format,
+                status = "CALLING_UNITY_ADS_SHOW"
+            )
             try {
-                gateway.show(targetActivity, placementId, requestId, showListener)
+                gateway.show(activity, slot.placementId, showListener)
             } catch (t: Throwable) {
-                Log.e(TAG, "UnityAds.show exception: ${t.message}", t)
                 handleShowFailure(
-                    requestId,
-                    UnityAds.UnityAdsShowError.INTERNAL_ERROR,
-                    t.message ?: "Unexpected show error"
+                    format = slot.format,
+                    requestId = requestId,
+                    error = UnityAds.UnityAdsShowError.INTERNAL_ERROR,
+                    message = t.message ?: "Unexpected UnityAds.show exception"
                 )
             }
         }
     }
 
     private fun handleAdLoadFailed(
+        format: AdFormat,
         requestId: String,
         error: UnityAds.UnityAdsLoadError,
         message: String
     ) {
-        if (!clearSession(requestId)) return
-        Log.w(TAG, "Unity Ads failed to load (requestId=$requestId, error=$error, msg=$message)")
+        val slot = slotFor(format)
+        val wasUserRequested: Boolean
+        synchronized(lock) {
+            if (slot.requestId != requestId || slot.status != SlotStatus.LOADING) {
+                return
+            }
+            wasUserRequested = slot.showWhenLoaded
+            if (wasUserRequested) {
+                slot.lastFailureTimestampMs = timeMillisProvider()
+            }
+            slot.resetToIdle()
+            publishUiStateLocked()
+        }
+
+        logLifecycleEvent(
+            event = "AD_LOAD_FAILED",
+            requestId = requestId,
+            placementId = slot.placementId,
+            format = format,
+            status = "error=$error, message=$message"
+        )
 
         scope.launch {
             statisticsManager.markAdFailed(requestId)
         }
 
-        val messageRes = when (error) {
-            UnityAds.UnityAdsLoadError.NO_FILL -> R.string.err_ad_not_available
-            UnityAds.UnityAdsLoadError.TIMEOUT -> R.string.err_ad_timeout
-            UnityAds.UnityAdsLoadError.INVALID_ARGUMENT -> R.string.err_ad_invalid_config
-            UnityAds.UnityAdsLoadError.INITIALIZE_FAILED -> R.string.err_ad_init_failed
-            UnityAds.UnityAdsLoadError.INTERNAL_ERROR -> R.string.err_ad_load_failed
+        // Never trigger an automatic retry loop on load failure!
+        if (wasUserRequested) {
+            val messageRes = when (error) {
+                UnityAds.UnityAdsLoadError.NO_FILL -> R.string.err_ad_not_available
+                UnityAds.UnityAdsLoadError.TIMEOUT -> R.string.err_ad_timeout
+                UnityAds.UnityAdsLoadError.INVALID_ARGUMENT -> R.string.err_ad_invalid_config
+                UnityAds.UnityAdsLoadError.INITIALIZE_FAILED -> R.string.err_ad_init_failed
+                UnityAds.UnityAdsLoadError.INTERNAL_ERROR -> R.string.err_ad_load_failed
+            }
+            emitFeedback(messageRes, isError = true)
         }
-        // Never auto-retry; user may manually tap again.
-        emitFeedback(messageRes, isError = true)
     }
 
-    private fun handleShowStart(requestId: String) {
+    private fun handleShowStart(format: AdFormat, requestId: String) {
+        val slot = slotFor(format)
         val shouldRecordImpression = synchronized(lock) {
-            val session = activeSession
-            if (session == null || session.requestId != requestId || session.hasStartedImpression) {
+            if (slot.requestId != requestId || slot.hasStartedImpression) {
                 false
             } else {
-                session.hasStartedImpression = true
+                slot.hasStartedImpression = true
                 true
             }
         }
         if (!shouldRecordImpression) return
+
+        logLifecycleEvent(
+            event = "AD_SHOW_STARTED",
+            requestId = requestId,
+            placementId = slot.placementId,
+            format = format,
+            status = "IMPRESSION_STARTED"
+        )
 
         // Count an impression ONLY after actual Unity Ads start callback (max 1 per request)
         scope.launch {
@@ -550,41 +854,57 @@ class UnityAdsManager(
     }
 
     private fun handleShowComplete(
-        requestId: String,
         format: AdFormat,
-        placementId: String,
+        requestId: String,
         state: UnityAds.UnityAdsShowCompletionState
     ) {
-        val shouldProcessCompletion = synchronized(lock) {
-            val session = activeSession
-            if (session == null || session.requestId != requestId || session.hasCompleted) {
+        val slot = slotFor(format)
+        val shouldGrantReward: Boolean
+        val processed = synchronized(lock) {
+            if (slot.requestId != requestId || slot.hasCompleted) {
+                shouldGrantReward = false
                 false
             } else {
-                session.hasCompleted = true
-                if (format == AdFormat.REWARDED && state == UnityAds.UnityAdsShowCompletionState.COMPLETED) {
-                    session.rewardGranted = true
+                slot.hasCompleted = true
+                shouldGrantReward =
+                    format == AdFormat.REWARDED &&
+                        state == UnityAds.UnityAdsShowCompletionState.COMPLETED &&
+                        !slot.rewardGranted
+                if (shouldGrantReward) {
+                    slot.rewardGranted = true
                 }
-                activeSession = null
-                _uiState.value = _uiState.value.copy(
-                    phase = AdSessionPhase.IDLE,
-                    activeFormat = null,
-                    activeRequestId = null
-                )
+                slot.resetToIdle()
+                publishUiStateLocked()
                 true
             }
         }
-        if (!shouldProcessCompletion) return
+        if (!processed) return
+
+        logLifecycleEvent(
+            event = "AD_SHOW_COMPLETED",
+            requestId = requestId,
+            placementId = slot.placementId,
+            format = format,
+            status = state.name
+        )
 
         when {
-            format == AdFormat.REWARDED && state == UnityAds.UnityAdsShowCompletionState.COMPLETED -> {
+            shouldGrantReward -> {
                 val transactionId = "reward_$requestId"
                 scope.launch {
                     val granted = statisticsManager.grantRewardOnce(
                         transactionId = transactionId,
                         requestId = requestId,
-                        placementId = placementId
+                        placementId = slot.placementId
                     )
                     if (granted) {
+                        logLifecycleEvent(
+                            event = "REWARD_GRANTED",
+                            requestId = requestId,
+                            placementId = slot.placementId,
+                            format = format,
+                            status = "transactionId=$transactionId"
+                        )
                         emitFeedback(
                             messageResId = R.string.msg_reward_collected,
                             isError = false,
@@ -595,26 +915,48 @@ class UnityAdsManager(
             }
 
             format == AdFormat.REWARDED -> {
-                // Skipped rewarded ad -> NO reward
                 scope.launch { statisticsManager.markAdSkipped(requestId) }
                 emitFeedback(R.string.msg_ad_skipped, isError = false)
             }
 
             else -> {
-                // Interstitial ad -> NEVER grants rewards
+                // Interstitial ads must NEVER grant rewards
                 scope.launch { statisticsManager.markAdCompletedWithoutReward(requestId) }
                 emitFeedback(R.string.msg_interstitial_completed, isError = false)
             }
         }
+
+        // Automatically preload the next ad for this placement in the background
+        if (enableAutoPreload && isInternetAvailableProvider()) {
+            loadPlacement(format = format, showWhenLoaded = false, activity = null)
+        }
     }
 
     private fun handleShowFailure(
+        format: AdFormat,
         requestId: String,
         error: UnityAds.UnityAdsShowError,
         message: String
     ) {
-        if (!clearSession(requestId)) return
-        Log.w(TAG, "Unity Ads failed to show (requestId=$requestId, error=$error, msg=$message)")
+        val slot = slotFor(format)
+        val processed = synchronized(lock) {
+            if (slot.requestId != requestId || slot.status != SlotStatus.SHOWING) {
+                false
+            } else {
+                slot.resetToIdle()
+                publishUiStateLocked()
+                true
+            }
+        }
+        if (!processed) return
+
+        logLifecycleEvent(
+            event = "AD_SHOW_FAILED",
+            requestId = requestId,
+            placementId = slot.placementId,
+            format = format,
+            status = "error=$error, message=$message"
+        )
 
         scope.launch {
             statisticsManager.markAdFailed(requestId)
@@ -633,23 +975,27 @@ class UnityAdsManager(
             else -> R.string.err_ad_show_failed
         }
         emitFeedback(messageRes, isError = true)
+
+        // Automatically reload a fresh ad for this placement after show failure (if online & initialized)
+        if (enableAutoPreload &&
+            isInternetAvailableProvider() &&
+            error != UnityAds.UnityAdsShowError.NO_CONNECTION &&
+            error != UnityAds.UnityAdsShowError.NOT_INITIALIZED
+        ) {
+            loadPlacement(format = format, showWhenLoaded = false, activity = null)
+        }
     }
 
-    private fun clearSession(requestId: String): Boolean {
-        return synchronized(lock) {
-            val session = activeSession
-            if (session == null || session.requestId != requestId) {
-                false
-            } else {
-                activeSession = null
-                _uiState.value = _uiState.value.copy(
-                    phase = AdSessionPhase.IDLE,
-                    activeFormat = null,
-                    activeRequestId = null
-                )
-                true
-            }
-        }
+    private fun PlacementSlot.resetToIdle() {
+        status = SlotStatus.IDLE
+        requestId = null
+        hasLoaded = false
+        hasShown = false
+        hasStartedImpression = false
+        hasCompleted = false
+        rewardGranted = false
+        showWhenLoaded = false
+        pendingActivityRef = null
     }
 
     private fun emitFeedback(
@@ -666,7 +1012,39 @@ class UnityAdsManager(
         )
     }
 
+    private fun logLifecycleEvent(
+        event: String,
+        requestId: String,
+        placementId: String,
+        format: AdFormat,
+        status: String
+    ) {
+        val timestamp = timeMillisProvider()
+        val line =
+            "[$event] requestId=$requestId | adUnitId=$placementId | format=${format.name} | timestamp=$timestamp | status=$status"
+        if (event.contains("FAILED")) {
+            safeLogError(line)
+        } else {
+            safeLogInfo(line)
+        }
+    }
+
+    private fun safeLogInfo(message: String) {
+        try {
+            Log.i(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun safeLogError(message: String) {
+        try {
+            Log.e(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
     companion object {
-        private const val TAG = "UnityAdsManager"
+        private const val TAG = "UnityAdsDiagnostics"
+        const val DEFAULT_FAILURE_COOLDOWN_MS = 30_000L
     }
 }

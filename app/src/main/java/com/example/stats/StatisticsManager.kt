@@ -1,5 +1,6 @@
 package com.example.stats
 
+import android.util.Log
 import com.example.data.local.AdRequestEntity
 import com.example.data.local.StatsDao
 import com.example.data.local.UserStatsEntity
@@ -45,55 +46,93 @@ class StatisticsManager(
     }
 
     suspend fun syncCalendarDate(): UserStatistics {
-        val today = dateProvider()
-        val entity = statsDao.ensureDateSynced(today, ::daysBetween)
-        return entity.toDomain()
+        return try {
+            val today = dateProvider()
+            val entity = statsDao.ensureDateSynced(today, ::daysBetween)
+            entity.toDomain()
+        } catch (t: Throwable) {
+            safeLogError("Failed to sync calendar date in Room database", t)
+            UserStatistics(dayStreak = 1, lastActiveDate = dateProvider())
+        }
     }
 
     /**
-     * Records a single actual Unity Ads load request. Never increments impressions or rewards.
+     * Atomically verifies requestId has not already been recorded and persists it in Room.
+     * Returns true ONLY if the new request was safely stored; returns false on duplicate or DB failure
+     * so callers can abort UnityAds.load() and never silently lose tracking.
      */
     suspend fun recordAdRequest(
         requestId: String,
         placementId: String,
         adFormat: String
     ): Boolean {
-        return statsDao.recordAdRequestTx(
-            requestId = requestId,
-            placementId = placementId,
-            adFormat = adFormat,
-            todayKey = dateProvider(),
-            nowMillis = timeMillisProvider(),
-            dayDiffCalculator = ::daysBetween
-        )
+        return try {
+            val existing = statsDao.getAdRequest(requestId)
+            if (existing != null) {
+                safeLogWarn("Duplicate ad request rejected before load: requestId=$requestId")
+                return false
+            }
+            statsDao.recordAdRequestTx(
+                requestId = requestId,
+                placementId = placementId,
+                adFormat = adFormat,
+                todayKey = dateProvider(),
+                nowMillis = timeMillisProvider(),
+                dayDiffCalculator = ::daysBetween
+            )
+        } catch (t: Throwable) {
+            safeLogError("Database error recording ad request (requestId=$requestId)", t)
+            false
+        }
     }
 
     suspend fun markAdLoaded(requestId: String) {
-        statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_LOADED)
+        try {
+            statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_LOADED)
+        } catch (t: Throwable) {
+            safeLogError("Database error marking ad loaded (requestId=$requestId)", t)
+        }
     }
 
     suspend fun markAdFailed(requestId: String) {
-        statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_FAILED)
+        try {
+            statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_FAILED)
+        } catch (t: Throwable) {
+            safeLogError("Database error marking ad failed (requestId=$requestId)", t)
+        }
     }
 
     suspend fun markAdSkipped(requestId: String) {
-        statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_SKIPPED)
+        try {
+            statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_SKIPPED)
+        } catch (t: Throwable) {
+            safeLogError("Database error marking ad skipped (requestId=$requestId)", t)
+        }
     }
 
     suspend fun markAdCompletedWithoutReward(requestId: String) {
-        statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_COMPLETED)
+        try {
+            statsDao.updateAdRequestStatus(requestId, AdRequestEntity.STATUS_COMPLETED)
+        } catch (t: Throwable) {
+            safeLogError("Database error marking ad completed (requestId=$requestId)", t)
+        }
     }
 
     /**
      * Counts an impression ONLY after the actual Unity Ads onUnityAdsShowStart callback.
-     * Enforces maximum 1 impression per unique requestId at the SQLite layer.
+     * Enforces maximum 1 impression per unique requestId inside an atomic Room transaction.
      */
     suspend fun recordAdImpression(requestId: String): Boolean {
-        return statsDao.recordImpressionOnceTx(
-            requestId = requestId,
-            todayKey = dateProvider(),
-            dayDiffCalculator = ::daysBetween
-        )
+        return try {
+            statsDao.recordImpressionOnceTx(
+                requestId = requestId,
+                todayKey = dateProvider(),
+                dayDiffCalculator = ::daysBetween
+            )
+        } catch (t: Throwable) {
+            safeLogError("Database error recording impression (requestId=$requestId)", t)
+            false
+        }
     }
 
     /**
@@ -105,14 +144,22 @@ class StatisticsManager(
         requestId: String,
         placementId: String
     ): Boolean {
-        return statsDao.grantRewardOnceTx(
-            transactionId = transactionId,
-            requestId = requestId,
-            placementId = placementId,
-            todayKey = dateProvider(),
-            nowMillis = timeMillisProvider(),
-            dayDiffCalculator = ::daysBetween
-        )
+        return try {
+            statsDao.grantRewardOnceTx(
+                transactionId = transactionId,
+                requestId = requestId,
+                placementId = placementId,
+                todayKey = dateProvider(),
+                nowMillis = timeMillisProvider(),
+                dayDiffCalculator = ::daysBetween
+            )
+        } catch (t: Throwable) {
+            safeLogError(
+                "Database error granting reward (transactionId=$transactionId, requestId=$requestId)",
+                t
+            )
+            false
+        }
     }
 
     private fun UserStatsEntity.toDomain(): UserStatistics = UserStatistics(
@@ -124,7 +171,24 @@ class StatisticsManager(
         lastActiveDate = lastActiveDate
     )
 
+    private fun safeLogWarn(message: String) {
+        try {
+            Log.w(TAG, message)
+        } catch (_: Throwable) {
+            // Safe fallback in pure JVM unit tests where android.util.Log is stubbed
+        }
+    }
+
+    private fun safeLogError(message: String, throwable: Throwable) {
+        try {
+            Log.e(TAG, message, throwable)
+        } catch (_: Throwable) {
+            // Safe fallback in pure JVM unit tests where android.util.Log is stubbed
+        }
+    }
+
     companion object {
+        private const val TAG = "StatisticsManager"
         private const val DATE_PATTERN = "yyyy-MM-dd"
 
         fun currentLocalDateKey(nowMillis: Long = System.currentTimeMillis()): String {
